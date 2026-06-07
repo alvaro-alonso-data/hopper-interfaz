@@ -211,7 +211,7 @@ select:focus{border-color:var(--blue-bright);box-shadow:0 0 0 3px var(--blue-sof
 .barrow{color:var(--muted-2);font-size:18px}
 .verdict{align-items:center}
 .vpill{display:inline-flex;align-items:center;gap:6px;font-family:'Space Grotesk';font-weight:700;font-size:16px;
-  padding:8px 14px;border-radius:10px;transition:.35s;white-space:nowrap}
+  padding:8px 14px;border-radius:10px;transition:background .18s ease,color .18s ease,border-color .18s ease;white-space:nowrap}
 .verdict.ok .vpill{background:var(--green-soft);color:#6ee79f;border:1px solid rgba(34,197,94,.35)}
 .verdict.bad .vpill{background:var(--red-soft);color:#ff9a9a;border:1px solid rgba(239,68,68,.4)}
 @media(max-width:640px){.bridge{grid-template-columns:1fr;gap:4px;padding:18px}.barrow{transform:rotate(90deg);margin:1px auto;font-size:14px}.bcell{padding:7px 0}.bcell.hero .bv{font-size:42px}}
@@ -615,12 +615,43 @@ const NOMBRES={"909":{"t":"Portaequipajes","d":"CRUZ Evo Rack - Portaequipajes d
 const ORDEN_TIPOS=['Portaequipajes','Barras','Fijaciones','Accesorios'];
 function tiposDisp(){const t=[...new Set(Object.values(NOMBRES).map(x=>x.t))];return ORDEN_TIPOS.filter(x=>t.includes(x)).concat(t.filter(x=>!ORDEN_TIPOS.includes(x)));}
 function codesDe(tp){return Object.keys(NOMBRES).filter(c=>NOMBRES[c].t===tp);}
+/* ===== Disponibilidad de datos por cliente (Fix 2) =====
+   Un combo (cli, ag, mes) es navegable solo si: hay modelo (ran.m), escenario (scen) y estimación (est).
+   Así filtramos tipos, agrupaciones y meses para no llegar nunca a un combo vacío. */
+function agTieneDatos(cli,ag){
+  const r=D.ran[cli+'_'+ag];
+  if(!(r&&r.m))return false;
+  return D.mes.some(m=>D.scen[cli+'_'+ag+'_'+m.num]&&D.est[cli+'_'+ag+'_'+m.num]);
+}
+function mesesDe(cli,ag){
+  const r=D.ran[cli+'_'+ag];
+  if(!(r&&r.m))return [];
+  return D.mes.filter(m=>D.scen[cli+'_'+ag+'_'+m.num]&&D.est[cli+'_'+ag+'_'+m.num]);
+}
+function codesDeDisp(cli,tp){return codesDe(tp).filter(c=>agTieneDatos(cli,c));}
+function tiposDispCli(cli){return tiposDisp().filter(tp=>codesDeDisp(cli,tp).length>0);}
 function renderProducto(){
-  const act=(NOMBRES[cur.ag]||{}).t||tiposDisp()[0];
-  $('tipoTabs').innerHTML=tiposDisp().map(tp=>'<button class="seg-tab'+(tp===act?' on':'')+'" data-tipo="'+tp+'">'+tp+'</button>').join('');
-  $('chipsAgr').innerHTML=codesDe(act).map(c=>'<button class="chip'+(c===cur.ag?' on':'')+'" data-agr="'+c+'">'+c+'</button>').join('');
+  const tipos=tiposDispCli(cur.cli);
+  let act=(NOMBRES[cur.ag]||{}).t||tipos[0];
+  if(!tipos.includes(act))act=tipos[0];
+  $('tipoTabs').innerHTML=tipos.map(tp=>'<button class="seg-tab'+(tp===act?' on':'')+'" data-tipo="'+tp+'">'+tp+'</button>').join('');
+  $('chipsAgr').innerHTML=codesDeDisp(cur.cli,act).map(c=>'<button class="chip'+(c===cur.ag?' on':'')+'" data-agr="'+c+'">'+c+'</button>').join('');
   const n=NOMBRES[cur.ag];
   $('agrDesc').innerHTML=n?'<span class="ac">'+cur.ag+'</span><span class="ad">'+(n.d||'Sin descripción')+'</span>':'';
+  renderMeses();
+}
+function renderMeses(){
+  const ms=mesesDe(cur.cli,cur.ag);
+  $('chipsMes').innerHTML=ms.map(m=>'<button class="chip'+(m.num===cur.mes?' on':'')+'" data-mes="'+m.num+'">'+m.nombre+'</button>').join('');
+}
+function normalizeSelection(){
+  // Garantiza que la agrupación y el mes actuales tengan datos para el cliente.
+  if(!agTieneDatos(cur.cli,cur.ag)){
+    const b=bestComboFor(''+cur.cli);
+    if(b){cur.ag=b.ag;cur.mes=b.mes;cur.desc=null;}
+  }
+  const ms=mesesDe(cur.cli,cur.ag);
+  if(ms.length&&!ms.some(m=>m.num===cur.mes)){cur.mes=ms[0].num;cur.desc=null;}
 }
 const eKey=()=>cur.cli+'_'+cur.ag+'_'+cur.mes;
 const rKey=()=>cur.cli+'_'+cur.ag;
@@ -665,10 +696,27 @@ function renderCRM(){
 }
 const capTecho=e=>e.uh>0?e.uh:e.uc;
 function bestComboFor(cli){
-  let best=null,bestD=-1;const pre=cli+'_';
-  for(const k in D.scen){if(k.indexOf(pre)===0){const peak=Math.max.apply(null,D.scen[k].u);
-    if(peak>bestD){bestD=peak;const p=k.split('_');best={ag:p[1],mes:parseInt(p[2])};}}}
-  return best;
+  // Preferimos combos donde el veredicto CAMBIA al mover el slider:
+  // el techo cae dentro del rango de la curva de demanda -> min(u) <= techo <= max(u).
+  // Si hay varios, nos quedamos con el de mayor lift (pico de demanda).
+  // Solo consideramos combos navegables: agrupación en NOMBRES, con modelo, escenario y estimación.
+  let cross=null,crossLift=-1;   // combos que cruzan el techo
+  let fb=null,fbLift=-1;         // fallback: mayor pico, por si ninguno cruza
+  for(const ag of D.agr){
+    if(!NOMBRES[ag])continue;
+    const r=D.ran[cli+'_'+ag];
+    if(!(r&&r.m))continue;
+    for(const m of D.mes){
+      const key=cli+'_'+ag+'_'+m.num;
+      const s=D.scen[key],e=D.est[key];
+      if(!s||!e)continue;
+      const u=s.u,lift=Math.max.apply(null,u),umin=Math.min.apply(null,u);
+      const techo=capTecho(e);
+      if(lift>fbLift){fbLift=lift;fb={ag:ag,mes:m.num};}
+      if(techo>=umin&&techo<=lift&&lift>crossLift){crossLift=lift;cross={ag:ag,mes:m.num};}
+    }
+  }
+  return cross||fb;
 }
 function interp(d,u,x){
   if(x<=d[0])return u[0];
@@ -685,11 +733,10 @@ function animateVal(el,to){
 }
 function buildControls(){
   $('selCli').innerHTML=D.cli.map(c=>'<option value="'+c+'">'+c+' — '+segLabel(c)+'</option>').join('');
-  $('chipsMes').innerHTML=D.mes.map(m=>'<button class="chip" data-mes="'+m.num+'">'+m.nombre+'</button>').join('');
   $('presets').innerHTML=PRESETS.map((p,i)=>'<button class="preset" data-p="'+i+'"><div class="pt">'+p.t+'</div><div class="pd">'+p.d+'</div><div class="parrow">Cargar caso →</div></button>').join('');
   $('selCli').addEventListener('change',()=>{cur.cli=parseInt($('selCli').value);const b=bestComboFor(''+cur.cli);if(b){cur.ag=b.ag;cur.mes=b.mes;}resetDesc();updateAll();});
   $('chipsMes').addEventListener('click',e=>{const b=e.target.closest('[data-mes]');if(!b)return;cur.mes=parseInt(b.dataset.mes);resetDesc();updateAll();});
-  $('tipoTabs').addEventListener('click',e=>{const b=e.target.closest('[data-tipo]');if(!b)return;const cs=codesDe(b.dataset.tipo);if(cs.length){cur.ag=cs.includes(cur.ag)?cur.ag:cs[0];resetDesc();updateAll();}});
+  $('tipoTabs').addEventListener('click',e=>{const b=e.target.closest('[data-tipo]');if(!b)return;const cs=codesDeDisp(cur.cli,b.dataset.tipo);if(cs.length){cur.ag=cs.includes(cur.ag)?cur.ag:cs[0];resetDesc();updateAll();}});
   $('chipsAgr').addEventListener('click',e=>{const b=e.target.closest('[data-agr]');if(!b)return;cur.ag=b.dataset.agr;resetDesc();updateAll();});
   $('presets').addEventListener('click',e=>{const b=e.target.closest('[data-p]');if(!b)return;const p=PRESETS[+b.dataset.p];cur.cli=p.cli;cur.ag=p.ag;cur.mes=p.mes;resetDesc();updateAll();window.scrollTo({top:0,behavior:'smooth'});});
   $('slider').addEventListener('input',onSlide);
@@ -708,6 +755,7 @@ function syncControls(){
   document.querySelectorAll('#presets .preset').forEach((c,i)=>{const p=PRESETS[i];c.classList.toggle('on',p&&p.cli===cur.cli&&p.ag===cur.ag&&p.mes===cur.mes);});
 }
 function updateAll(){
+  normalizeSelection();
   syncControls();
   renderProducto();
   const e=estOf(),r=ranOf(),s=scenOf();
